@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 
+import functools
+import threading
+
 from mcp.server.fastmcp import FastMCP
 
 from . import tools
@@ -26,16 +29,44 @@ Work in two layers, and label which layer each statement comes from:
 
 mcp = FastMCP("gautam", instructions=INSTRUCTIONS)
 _lib: Library | None = None
+_lock = threading.RLock()  # one database connection: one tool call at a time (and the warm-up)
 
 
 def lib() -> Library:
     global _lib
-    if _lib is None:
-        _lib = Library()
+    with _lock:
+        if _lib is None:
+            _lib = Library()
     return _lib
 
 
-def _fmt_hits(hits: list[dict]) -> str:
+def locked(fn):
+    """Run a tool while holding the library lock (the warm-up may still be running)."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with _lock:
+            return fn(*args, **kwargs)
+    return run
+
+
+def _warm_up() -> None:
+    """Load the model and fingerprints at start-up, so the first real search is quick."""
+    try:
+        with _lock:
+            lib().search("protein dynamics", k=1)
+        log("warm-up done: model and fingerprints loaded")
+    except Exception as e:  # never block the server
+        log(f"warm-up skipped: {e}")
+
+
+def _excerpt(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    cut = text[:max_chars].rsplit(" ", 1)[0]
+    return cut + " …"
+
+
+def _fmt_hits(hits: list[dict], max_chars: int = 900) -> str:
     if not hits:
         return "No matching passages in the library."
     out = []
@@ -44,28 +75,25 @@ def _fmt_hits(hits: list[dict]) -> str:
         sec = f" · {h['section']}" if h["section"] else ""
         where = f", p.{h['page']}" if h["page"] else ""
         out.append(f"[{i}] [{h['citekey']}{where}] {h['title']} ({h['year']}){flag}\n"
-                   f"    DOI: {h['doi'] or 'none'}{sec}\n    {h['text']}")
+                   f"    DOI: {h['doi'] or 'none'}{sec}\n    {_excerpt(h['text'], max_chars)}")
     return "\n\n".join(out)
 
 
 @mcp.tool()
+@locked
 def search_papers(query: str, k: int = 8, year_from: int | None = None, year_to: int | None = None,
-                  per_paper: int = 1) -> str:
+                  per_paper: int = 1, full: bool = False) -> str:
     """Find the passages in the local paper library that best answer a question.
-    Combines meaning-based and exact-keyword search. Returns passages with [citekey, page].
-    per_paper=1 (default) gives k different papers; raise it to see more passages from the same paper."""
-    L = lib()
-    todo, _, _ = L.scan()
-    note = ""
-    if todo:
-        if len(todo) <= 5:
-            L.update(workers=1)
-        else:
-            note = f"\n\n(Note: {len(todo)} new PDFs are not indexed yet; call update_library.)"
-    return _fmt_hits(L.search(query, k=k, year_from=year_from, year_to=year_to, per_paper=per_paper)) + note
+    Combines meaning-based and exact-keyword search. Returns excerpts with [citekey, page].
+    per_paper=1 (default) gives k different papers; raise it to see more passages from the same paper.
+    full=True returns whole passages instead of ~150-word excerpts (or use get_paper_text)."""
+    with _lock:
+        hits = lib().search(query, k=k, year_from=year_from, year_to=year_to, per_paper=per_paper)
+    return _fmt_hits(hits, 0 if full else 900)
 
 
 @mcp.tool()
+@locked
 def update_library(limit: int = 25, workers: int = 4) -> str:
     """Index new, changed, moved or deleted PDFs, reading `workers` PDFs in parallel.
     Works in batches of `limit` files; call again if more remain."""
@@ -73,6 +101,7 @@ def update_library(limit: int = 25, workers: int = 4) -> str:
 
 
 @mcp.tool()
+@locked
 def library_status() -> str:
     """How many papers and passages are indexed, how many are waiting, and where things are stored."""
     L = lib()
@@ -84,6 +113,7 @@ def library_status() -> str:
 
 
 @mcp.tool()
+@locked
 def list_papers(title_contains: str = "", limit: int = 50) -> str:
     """List papers in the library (citekey, year, title), optionally filtered by words in the title."""
     rows = [r for r in lib().store.all_papers()
@@ -93,6 +123,7 @@ def list_papers(title_contains: str = "", limit: int = 50) -> str:
 
 
 @mcp.tool()
+@locked
 def get_paper(ref: str) -> str:
     """Details of one paper (by citekey, DOI or title words), including its summary if one exists."""
     card = tools.paper_card(lib(), ref)
@@ -104,6 +135,7 @@ def get_paper(ref: str) -> str:
 
 
 @mcp.tool()
+@locked
 def get_paper_text(ref: str, start: int = 0, max_chars: int = 80000) -> str:
     """Full text of one paper (by citekey, DOI or title), plus the one-page summary template.
     If 'more' is true, call again with start = start + max_chars."""
@@ -112,6 +144,7 @@ def get_paper_text(ref: str, start: int = 0, max_chars: int = 80000) -> str:
 
 
 @mcp.tool()
+@locked
 def save_summary(ref: str, markdown: str) -> str:
     """Save a one-page summary (markdown) for a paper. Overwrites any earlier summary."""
     out = tools.save_summary(lib(), ref, markdown)
@@ -119,6 +152,7 @@ def save_summary(ref: str, markdown: str) -> str:
 
 
 @mcp.tool()
+@locked
 def export_bib(refs: list[str] | None = None, file_name: str | None = None) -> str:
     """Write BibTeX for the given papers (citekeys, DOIs or titles), or the whole library if refs is empty."""
     r = tools.export_bib(lib(), refs, file_name)
@@ -133,6 +167,7 @@ def export_bib(refs: list[str] | None = None, file_name: str | None = None) -> s
 
 
 @mcp.tool()
+@locked
 def verify_bib(bib_path: str) -> str:
     """Check every reference in a .bib file against Crossref: fake or broken DOIs, missing DOIs,
     title/year/author mismatches and retractions. Writes a report and a corrected copy (*.checked.bib)."""
@@ -141,6 +176,7 @@ def verify_bib(bib_path: str) -> str:
 
 
 @mcp.tool()
+@locked
 def fetch_missing(bib_path: str) -> str:
     """For each reference in a .bib file that is not in the library, download a free legal PDF
     (arXiv, Unpaywall, Europe PMC) into the inbox and index it. Others go on a to-download list with library links."""
@@ -148,6 +184,7 @@ def fetch_missing(bib_path: str) -> str:
 
 
 @mcp.tool()
+@locked
 def refresh_metadata(only_missing: bool = True) -> str:
     """Fill in paper details from Crossref, or with only_missing=False re-check all papers (catches new retractions)."""
     return lib().refresh_metadata(only_missing=only_missing)
@@ -155,6 +192,7 @@ def refresh_metadata(only_missing: bool = True) -> str:
 
 def main() -> None:
     log("Project Gautam MCP server starting")
+    threading.Thread(target=_warm_up, daemon=True).start()
     mcp.run()
 
 

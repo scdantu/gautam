@@ -186,6 +186,7 @@ class Library:
             if not r["ok"]:
                 rep.failed.append((p, r["error"]))
                 log(f"failed {Path(p).name}: {r['error']}")
+                self._remember_failure(p, r["error"])
                 return
             sha, existing = r["sha"], self.store.paper_by_path(p)
             same = self.store.paper_by_sha1(sha)
@@ -209,6 +210,7 @@ class Library:
             seen_sha.add(sha)
             if not r["chunks"]:
                 rep.failed.append((p, "no readable text (scanned image PDF? needs OCR)"))
+                self._remember_failure(p, "no readable text")
                 return
             c = r["content"]
             pdf_title = c.meta_title  # already checked: not "Microsoft Word - ...", not a file name
@@ -251,6 +253,14 @@ class Library:
             self.store.db.execute("UPDATE papers SET path=? WHERE id=?", (f"archived:{r['path']}", r["id"]))
         self.store.db.commit()
         return f"Archived {len(rows)} papers. Their PDFs can now be deleted; text and fingerprints are kept."
+
+    def _remember_failure(self, path: str, reason: str) -> None:
+        """Skip this file on later runs until it changes (e.g. after OCR)."""
+        try:
+            st = os.stat(path)
+            self.store.skip_file(path, st.st_size, st.st_mtime, f"failed: {reason}")
+        except OSError:
+            pass
 
     # ---- stage 2: details from Crossref
     def _lookup(self, row) -> dict | None:
@@ -352,6 +362,26 @@ class Library:
         return f"Checked {len(rows)} papers; details found for {rep.meta_found}; {newly} newly flagged as retracted."
 
     # ------------------------------------------------------------ search
+    def _distinctive(self, words: list[str], max_share: float = 0.05, floor: int = 50) -> list[str]:
+        """Keep words found in at most ``max_share`` of passages (cached; counting stops early)."""
+        cache = self.__dict__.setdefault("_df_cache", {})
+        if "_total" not in cache:
+            cache["_total"] = self.store.db.execute("SELECT max(rowid) FROM chunks_fts").fetchone()[0] or 0
+        cap = max(floor, int(cache["_total"] * max_share))
+        keep = []
+        for w in words:
+            key = w.lower()
+            if key not in cache:
+                try:
+                    cache[key] = self.store.db.execute(
+                        "SELECT count(*) FROM (SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)",
+                        ('"' + w.replace('"', "") + '"', cap + 1)).fetchone()[0]
+                except Exception:
+                    cache[key] = 0
+            if cache[key] <= cap:
+                keep.append(w)
+        return keep
+
     def _scores(self, mat, q):
         """Similarity of the question to every passage. Uses the GPU when the model is on one: the fingerprints
         are copied there once (about 0.8 GB per million passages) and each search is then a single fast step."""
@@ -389,6 +419,8 @@ class Library:
                 ranks[int(ids[i])] = ranks.get(int(ids[i]), 0) + 1 / (60 + r)
                 cos[int(ids[i])] = float(sims[i])
         words = [w for w in re.findall(r"[\w\-]+", query) if len(w) > 1 and w.lower() not in _STOP]
+        if mode == "hybrid":
+            words = self._distinctive(words)  # common words only slow it down; meaning search covers them
         if words and mode in ("hybrid", "keyword"):
             fts_q = " OR ".join('"' + w.replace('"', "") + '"' for w in words)
             for r, cid in enumerate(self.store.fts(fts_q, 100)):

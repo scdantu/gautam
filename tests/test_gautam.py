@@ -280,3 +280,24 @@ def test_abstracts_and_fulltext_replaces_abstract(lib):
     assert any(n == "author: Lewis Kay" and raw for n, q, rev, raw in sets)
     assert H._query('AUTH:"Kay LE"', raw=True).startswith('(AUTH:"Kay LE")')
     assert "OPEN_ACCESS" not in H._query("x", scope="all")
+
+
+def test_failed_pdf_is_not_retried_until_it_changes(lib):
+    """A broken PDF is tried once, then skipped until the file changes."""
+    L, d = lib
+    (d / "broken.pdf").write_bytes(b"not really a pdf")
+    r = L.update()
+    assert any("broken.pdf" in p for p, _ in r.failed)
+    assert not any(p.name == "broken.pdf" for p in L.scan()[0])
+    (d / "broken.pdf").write_bytes(b"still not a pdf, but changed")
+    assert any(p.name == "broken.pdf" for p in L.scan()[0])
+
+
+def test_common_words_left_out_of_keyword_search(lib):
+    """Words in most passages are dropped from the keyword half; rare ones stay."""
+    L, d = lib
+    for i in range(4):
+        make_pdf(d / f"x{i}.pdf", f"Paper {i} about loops", OTHER + f" Variant{i}. ", None)
+    L.update()
+    kept = L._distinctive(["Variant2", "isomerase"], max_share=0.3, floor=1)
+    assert "Variant2" in kept and "isomerase" not in kept
