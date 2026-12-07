@@ -446,40 +446,113 @@ class Harvester:
         return {"stored": got, "skipped_already_done": skip, "failed_or_duplicate": fail, "still_todo": left}
 
     # ---------------------------------------------------------------- abstracts for everything (all years)
-    def abstracts(self, max_per_topic: int | None = None, which: str = "all") -> dict:
+    def abstracts(self, max_per_topic: int | None = None, which: str = "all", workers: int = 4) -> dict:
         """Title + abstract for EVERY record on your topics (not only open access), back to MEDLINE's start.
-        Stored as 'abstract only' papers: searchable, citable, exportable; replaced by full text if that arrives."""
-        added = seen = 0
-        t0 = time.time()
-        for name, q, rev, raw in self._sets(which):
-            cursor, n = "*", 0
-            log(f"abstracts: {name}")
-            while True:
+        Stored as 'abstract only' papers: searchable, citable, exportable; replaced by full text if that arrives.
+
+        Fast and resumable: ``workers`` topics are paged through at once (pages within a topic must come in
+        order); each topic's position is saved after every page, so a stopped job continues where it was;
+        duplicates are checked a whole page at a time, and used citekeys are kept in memory."""
+        import queue
+
+        self.db.execute("CREATE TABLE IF NOT EXISTS abstract_progress ("
+                        "name TEXT PRIMARY KEY, cursor TEXT, n INTEGER, done INTEGER DEFAULT 0)")
+        self.db.commit()
+        prog = {r[0]: (r[1], r[2], r[3]) for r in self.db.execute("SELECT * FROM abstract_progress")}
+        sets = [x for x in self._sets(which) if not (prog.get(x[0], (None, 0, 0))[2])]
+        log(f"abstracts: {len(sets)} topics/authors to do ({len(self._sets(which)) - len(sets)} already finished)")
+        self._load_keys()
+        pages: queue.Queue = queue.Queue(maxsize=2 * workers)
+        stop = threading.Event()
+
+        def walk(name, q, rev, raw):
+            cursor, n = prog.get(name, ("*", 0, 0))[:2]
+            cursor, n = cursor or "*", n or 0
+            try:
+                _walk(name, q, rev, raw, cursor, n)
+            except Exception as e:  # never leave the main loop waiting
+                log(f"  {name}: {e}")
+                pages.put((name, None, cursor, n, False))
+
+        def _walk(name, q, rev, raw, cursor, n):
+            while not stop.is_set():
                 r = self._get(f"{EPMC}/search", {"query": self._query(q, "all", rev, raw), "format": "json",
                                                  "pageSize": 1000, "resultType": "core", "cursorMark": cursor})
                 if r is None or r.status_code != 200:
-                    log(f"  stopped early for {name} (error); run again to resume (done ones are skipped)")
-                    break
+                    pages.put((name, None, cursor, n, False))
+                    return
                 j = r.json()
                 res = j.get("resultList", {}).get("result", [])
-                for x in res:
-                    seen += 1
-                    added += self._store_abstract(x, name)
-                self.db.commit()  # one save per page of 1,000
                 n += len(res)
-                log(f"  {name}: {n} records looked at, {added} new abstracts so far ({time.time() - t0:.0f}s)")
                 nxt = j.get("nextCursorMark")
-                if not res or not nxt or nxt == cursor or (max_per_topic and n >= max_per_topic):
-                    break
+                done = not res or not nxt or nxt == cursor or bool(max_per_topic and n >= max_per_topic)
+                pages.put((name, res, nxt or cursor, n, done))
+                if done:
+                    return
                 cursor = nxt
+
+        added = seen = 0
+        t0 = time.time()
+        with ThreadPoolExecutor(max_workers=workers) as tp:
+            futs = [tp.submit(walk, *x) for x in sets]
+            live = len(futs)
+            while live:
+                name, res, cursor, n, done = pages.get()
+                if res is None:
+                    log(f"  {name}: stopped early (network); run again to continue from record {n}")
+                    live -= 1
+                    continue
+                seen += len(res)
+                added += self._store_abstract_page(res, name)
+                self.db.execute("INSERT OR REPLACE INTO abstract_progress VALUES (?,?,?,?)",
+                                (name, cursor, n, int(done)))
+                self.db.commit()  # one save per page of 1,000, with the topic's position
+                log(f"  {name}: {n} records looked at; {added} new abstracts in this run "
+                    f"({seen / max(1e-9, time.time() - t0):.0f} records/s)")
+                if done:
+                    live -= 1
+            stop.set()
         return {"records_seen": seen, "abstracts_added": added,
                 "next": "run `gautam index --stage embed` to fingerprint them"}
 
-    def _store_abstract(self, x: dict, topic: str) -> int:
+    def _load_keys(self) -> None:
+        """Keep every used citekey in memory (checking the database per suffix was slow)."""
+        if getattr(self, "_keys", None) is None:
+            self._keys = {r[0] for r in self.db.execute("SELECT citekey FROM papers WHERE citekey IS NOT NULL")}
+
+    def _taken(self, key: str) -> bool:
+        keys = getattr(self, "_keys", None)
+        return key in keys if keys is not None else self.lib.store.citekey_taken(key)
+
+    def _store_abstract_page(self, records: list[dict], topic: str) -> int:
+        """Store a page of records, checking duplicates for the whole page in two queries."""
+        dois = {(x.get("doi") or "").lower() for x in records if x.get("doi")}
+        paths = {f"abstract:{x.get('pmid') or x.get('id') or (x.get('doi') or '').lower()}" for x in records}
+        have_doi, have_path = set(), set()
+        for chunk in _chunks(sorted(dois), 500):
+            have_doi |= {r[0] for r in self.db.execute(
+                f"SELECT lower(doi) FROM papers WHERE doi IN ({','.join('?' * len(chunk))})", chunk)}
+        for chunk in _chunks(sorted(paths), 500):
+            have_path |= {r[0] for r in self.db.execute(
+                f"SELECT path FROM papers WHERE path IN ({','.join('?' * len(chunk))})", chunk)}
+        n = 0
+        for x in records:
+            doi = (x.get("doi") or "").lower() or None
+            key = f"abstract:{x.get('pmid') or x.get('id') or doi}"
+            if (doi and doi in have_doi) or key in have_path:
+                continue
+            if self._store_abstract(x, topic, checked=True):
+                n += 1
+                if doi:
+                    have_doi.add(doi)
+                have_path.add(key)
+        return n
+
+    def _store_abstract(self, x: dict, topic: str, checked: bool = False) -> int:
         doi = (x.get("doi") or "").lower() or None
         pmid = x.get("pmid") or x.get("id")
         key = f"abstract:{pmid or doi}"
-        if (doi and self.lib.store.paper_by_doi(doi)) or self.lib.store.paper_by_path(key):
+        if not checked and ((doi and self.lib.store.paper_by_doi(doi)) or self.lib.store.paper_by_path(key)):
             return 0  # already have it (full text or abstract)
         title = re.sub(r"<[^>]+>", "", x.get("title") or "").strip().rstrip(".")
         abstract = re.sub(r"<[^>]+>", " ", x.get("abstractText") or "")
@@ -496,7 +569,9 @@ class Harvester:
                 "journal": (ji.get("journal") or {}).get("title") or x.get("journalTitle"),
                 "volume": ji.get("volume"), "issue": ji.get("issue"), "pages": x.get("pageInfo"),
                 "type": "abstract", "meta_source": "europepmc", "stage": "meta"}
-        meta["citekey"] = make_citekey(meta, taken=self.lib.store.citekey_taken)
+        meta["citekey"] = make_citekey(meta, taken=self._taken)
+        if getattr(self, "_keys", None) is not None:
+            self._keys.add(meta["citekey"])
         text = f"{title}. {abstract}" if abstract else title
         chunk = Chunk(0, 0, "Abstract" if abstract else "Title only (no abstract in the record)", text)
         self.lib.store.add_paper(key, "", len(text), 0.0, meta, [chunk], None, text, 0, commit=False)
@@ -561,6 +636,11 @@ class Harvester:
         text = "\n\n".join(b.text for b in blocks)
         self.lib.store.add_paper(f"epmc:{row['pmcid']}", hashlib.sha1(xml).hexdigest(), len(xml), 0.0, meta,
                                  chunks, None, text, 0, commit=commit)
+
+
+def _chunks(items: list, n: int):
+    for i in range(0, len(items), n):
+        yield items[i:i + n]
 
 
 # -------------------------------------------------------------------- JATS XML -> passages

@@ -301,3 +301,44 @@ def test_common_words_left_out_of_keyword_search(lib):
     L.update()
     kept = L._distinctive(["Variant2", "isomerase"], max_share=0.3, floor=1)
     assert "Variant2" in kept and "isomerase" not in kept
+
+
+def test_abstracts_parallel_and_resumable(lib):
+    """Topics are paged in parallel; a second run continues, skipping finished topics and duplicates."""
+    from gautam import harvest
+    L, _ = lib
+    H = harvest.Harvester(L)
+    H.topics = {"A": "a", "B": "b"}
+    H.authors = {}
+    calls = []
+
+    def rec(i, t):
+        return {"pmid": f"{t}{i}", "doi": f"10.9/{t}{i}" if i % 2 else None, "title": f"Paper {t}{i} on loops",
+                "abstractText": "Loop dynamics.", "authorList": {"author": [{"lastName": "Smith"}]},
+                "pubYear": "2010"}
+
+    class R:
+        status_code = 200
+
+        def __init__(self, p):
+            self.p = p
+
+        def json(self):
+            return self.p
+
+    def fake_get(url, params=None, **k):
+        t = params["query"].split("(", 1)[1][0].upper()  # topic letter from the query
+        cur = params["cursorMark"]
+        calls.append((t, cur))
+        page = {"*": 0, "c1": 1}.get(cur, 2)
+        res = [rec(page * 3 + i, t) for i in range(3)] if page < 2 else []
+        return R({"resultList": {"result": res}, "nextCursorMark": f"c{page + 1}"})
+
+    H._get = fake_get
+    out = H.abstracts(workers=2)
+    assert out["abstracts_added"] == 12  # 2 topics x 2 pages x 3
+    keys = [r[0] for r in L.store.db.execute("SELECT citekey FROM papers WHERE type='abstract'")]
+    assert len(keys) == len(set(keys)) == 12  # 'smith2010paper' + suffixes, all unique
+    calls.clear()
+    again = H.abstracts(workers=2)
+    assert again["abstracts_added"] == 0 and calls == []  # both topics finished: nothing re-fetched
