@@ -190,10 +190,54 @@ def refresh_metadata(only_missing: bool = True) -> str:
     return lib().refresh_metadata(only_missing=only_missing)
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    """Start the server.
+
+    No arguments: local mode for Claude Desktop / Claude Code / Codex (talks over stdin/stdout).
+    --http: web mode for ChatGPT, at http://127.0.0.1:PORT/<secret>/mcp. Put a tunnel (cloudflared,
+    ngrok) in front of it; the secret path keeps strangers out, so treat the address like a password.
+    """
+    import argparse
+    import os
+    import secrets
+
+    ap = argparse.ArgumentParser(prog="gautam-mcp")
+    ap.add_argument("--http", action="store_true", help="serve over HTTP (for ChatGPT) instead of stdio")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1", help="keep 127.0.0.1 and use a tunnel; never expose directly")
+    ap.add_argument("--public-host", action="append", default=[],
+                    help="the tunnel's host name, e.g. abc-123.trycloudflare.com (repeatable); requests for "
+                         "any other name are refused")
+    a = ap.parse_args(argv)
     log("Project Gautam MCP server starting")
     threading.Thread(target=_warm_up, daemon=True).start()
-    mcp.run()
+    if not a.http:
+        mcp.run()
+        return
+    token = os.environ.get("GAUTAM_TOKEN") or lib().cfg.raw.get("server", {}).get("token")
+    if not token:
+        token_file = lib().cfg.data_dir / "server_token.txt"
+        if token_file.exists():
+            token = token_file.read_text().strip()
+        else:
+            token = secrets.token_urlsafe(24)
+            token_file.write_text(token + "\n")
+            token_file.chmod(0o600)
+    mcp.settings.host, mcp.settings.port = a.host, a.port
+    if a.public_host:
+        from mcp.server.transport_security import TransportSecuritySettings
+
+        hosts = [h.removeprefix("https://").removeprefix("http://").rstrip("/") for h in a.public_host]
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", *hosts, *[f"{h}:*" for h in hosts]],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", *[f"https://{h}" for h in hosts]])
+    else:
+        log("no --public-host given: only this computer can connect (tunnels will get error 421)")
+    mcp.settings.streamable_http_path = f"/{token}/mcp"
+    log(f"web mode on http://{a.host}:{a.port}/<secret>/mcp (secret kept in data/server_token.txt)")
+    log(f"ChatGPT connector URL = <your tunnel address>/{token}/mcp")
+    mcp.run(transport="streamable-http")
 
 
 if __name__ == "__main__":
